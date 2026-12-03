@@ -24,7 +24,7 @@ import toplist_data
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_file, url_for, Response
 from mutagen import File as MutagenFile
 from mutagen.flac import FLAC, Picture
-from mutagen.id3 import APIC, ID3, ID3NoHeaderError, USLT
+from mutagen.id3 import APIC, ID3, ID3NoHeaderError, TIT2, TPE1, USLT
 from mutagen.mp4 import MP4, MP4Cover
 
 from scrape_artist_images import (
@@ -2333,6 +2333,75 @@ def _progress_set(ticket: str, **kw):
     entry.update(kw)
 
 
+def _write_basic_tags(audio_path: Path, title: str, artist: str) -> bool:
+    """下载落盘后把标题/歌手写进文件 tags，避免 Unknown Artist。失败不影响下载结果。"""
+    if not title and not artist:
+        return False
+    try:
+        suffix = audio_path.suffix.lower()
+        if suffix == ".mp3":
+            try:
+                tags = ID3(str(audio_path))
+            except ID3NoHeaderError:
+                tags = ID3()
+            if title:
+                tags.delall("TIT2")
+                tags.add(TIT2(encoding=3, text=title))
+            if artist:
+                tags.delall("TPE1")
+                tags.add(TPE1(encoding=3, text=artist))
+            tags.save(str(audio_path))
+        elif suffix == ".m4a":
+            audio = MP4(str(audio_path))
+            if title:
+                audio["\xa9nam"] = [title]
+            if artist:
+                audio["\xa9ART"] = [artist]
+            audio.save()
+        elif suffix == ".flac":
+            audio = FLAC(str(audio_path))
+            if title:
+                audio["title"] = title
+            if artist:
+                audio["artist"] = artist
+                audio["albumartist"] = artist
+            audio.save()
+        else:
+            return False
+        clear_audio_metadata_flags_cache()
+        return True
+    except Exception as exc:
+        append_job_log(f"[WARN] basic tag write -> {audio_path} :: {exc}")
+        return False
+
+
+def _auto_scrape_downloaded_song(audio_path: Path, ticket: str = "", title: str = "", artist: str = "") -> dict:
+    """下载完成后自动补内嵌封面与歌词（不覆盖已有），并写基础 tags。结果只记日志。"""
+    result = {"tags": False, "cover": False, "lyrics": False, "errors": []}
+    # 1) 基础 tags（封面/歌词匹配都依赖标题+歌手）
+    result["tags"] = _write_basic_tags(audio_path, title, artist)
+    # 2) 内嵌封面
+    try:
+        _progress_set(ticket, stage="scraping-cover", stage_text="正在刮削专辑封面", percent=100)
+        cover = write_online_song_cover(overwrite=False, only_audio_path=str(audio_path))
+        result["cover"] = bool(cover.get("written")) or bool(cover.get("skipped_existing"))
+        if not result["cover"]:
+            result["errors"].append(f"cover:{' | '.join(cover.get('manual_candidates') or {}) and 'no-confident-match' or 'all-providers-failed'}")
+    except Exception as exc:
+        result["errors"].append(f"cover:{exc}")
+    # 3) 歌词
+    try:
+        _progress_set(ticket, stage="scraping-lyrics", stage_text="正在刮削歌词", percent=100)
+        lyric = try_auto_scrape_lyric_once(audio_path, overwrite=False)
+        result["lyrics"] = bool(lyric.get("ok"))
+        if not result["lyrics"]:
+            result["errors"].append(f"lyrics:{lyric.get('error')}")
+    except Exception as exc:
+        result["errors"].append(f"lyrics:{exc}")
+    append_job_log(f"[INFO] auto-scrape after download -> {audio_path} :: tags={result['tags']} cover={result['cover']} lyrics={result['lyrics']} errors={result['errors']}")
+    return result
+
+
 def lx_download_song(source: str, song_id: str, title: str, artist: str, quality: str = "128k", ticket: str = "") -> dict:
     """解析链接并下载音频到音乐下载目录，返回落盘路径（带进度记到 DOWNLOAD_PROGRESS）"""
     _progress_set(ticket, stage="resolving", stage_text="正在解析音源链接", percent=2)
@@ -2406,6 +2475,9 @@ def lx_download_song(source: str, song_id: str, title: str, artist: str, quality
         return {"ok": False, "error": "downloaded-file-too-small"}
     _progress_set(ticket, stage="done", stage_text="下载完成", percent=100,
                   downloaded_text=_format_size_text(target.stat().st_size), total_text=_format_size_text(target.stat().st_size))
+    # 下载完成即自动补 tags/封面/歌词（不覆盖已有；失败只记日志，不影响下载成功结果）
+    scrape_result = _auto_scrape_downloaded_song(audio_path, ticket=ticket, title=str(title or ""), artist=str(artist or ""))
+    _progress_set(ticket, stage="done", stage_text="下载完成" + (" · 已刮削封面" if scrape_result.get("cover") else "") + (" · 已嵌入歌词" if scrape_result.get("lyrics") else ""), percent=100)
     return {"ok": True, "path": str(target), "size_mb": round(size_mb, 2), "quality": quality,
             "source": resolved.get("lx_source"), "real_quality": _guess_quality_from_url(url) or quality}
 
