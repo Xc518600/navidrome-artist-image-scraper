@@ -21,6 +21,7 @@
       <a class="btn" href="/?page=artist-images">歌手头像</a>
       <a class="btn" href="/?page=music-library&view=lyrics">刮削歌词</a>
       <a class="btn" href="/?page=music-library&view=album-art">刮削专辑图</a>
+      <a class="btn" href="/?page=music-library&view=fix-tags">补全标签</a>
       <a class="btn" href="/?page=music-library&view=music-search">歌曲搜索下载</a>
       <a class="btn" href="/?page=music-library&view=toplist">排行榜</a>
       <a class="btn" href="/?page=settings">设置</a>
@@ -206,6 +207,64 @@
       {% endfor %}
       </ul>
     </div>
+  </section>
+  </div>
+  {% endif %}
+
+  {% if library_view == 'fix-tags' %}
+  <div class="search-panel">
+  <section class="card section-head-card">
+    <div class="section-head-row">
+      <div>
+        <h2>补全标签</h2>
+        <p class="hint">扫描音乐库中缺少标题/歌手/专辑的文件，按文件名到网易云 / QQ 音乐匹配元数据，可一并补内嵌封面和歌词。</p>
+      </div>
+      <div class="section-head-actions">
+        <a class="btn settings-lyrics-search-button album-art-back-home-button" href="/?page=music-library">返回首页</a>
+      </div>
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="settings-panel-title-row">
+      <h3>操作</h3>
+      <span class="settings-badge settings-badge-secondary" id="fix-tags-state-badge">空闲</span>
+    </div>
+    <div class="settings-detail-actions" style="flex-wrap:wrap; gap:8px;">
+      <label style="display:flex; align-items:center; gap:6px;">
+        <input type="checkbox" id="fix-tags-cover" checked> 同时补内嵌封面
+      </label>
+      <label style="display:flex; align-items:center; gap:6px;">
+        <input type="checkbox" id="fix-tags-lyrics"> 同时补内嵌歌词
+      </label>
+      <label style="display:flex; align-items:center; gap:6px;">
+        匹配分阈值
+        <input type="number" id="fix-tags-accept" value="80" min="0" max="200" step="5" style="width:70px;">
+      </label>
+      <label style="display:flex; align-items:center; gap:6px;">
+        最多处理
+        <input type="number" id="fix-tags-limit" value="0" min="0" step="10" style="width:80px;">
+        <span class="hint" style="margin:0;">0 = 全部</span>
+      </label>
+    </div>
+    <div class="settings-detail-actions" style="margin-top:12px; flex-wrap:wrap; gap:8px;">
+      <button type="button" class="btn btn-primary progress-btn" id="fix-tags-preview-button" data-idle-label="扫描并预览" data-loading-label="匹配中..." onclick="return runFixTags(false)">扫描并预览</button>
+      <button type="button" class="btn btn-primary progress-btn" id="fix-tags-write-button" data-idle-label="写入标签" data-loading-label="写入中..." onclick="return runFixTags(true)">写入标签</button>
+    </div>
+    <p class="hint" style="margin-top:10px;">写入前会把原文件备份到 <code>/config/tag-fix-backup/</code>，出问题可随时还原。</p>
+    <div id="fix-tags-progress" style="display:none; margin-top:12px;">
+      <div class="dl-text" id="fix-tags-progress-text">准备中</div>
+      <span class="dl-bar"><span class="dl-bar-fill" id="fix-tags-progress-bar" style="width:0%"></span></span>
+    </div>
+  </section>
+
+  <section class="card" id="fix-tags-result-panel" style="display:none;">
+    <div class="settings-panel-title-row">
+      <h3>匹配结果</h3>
+      <span class="settings-badge settings-badge-secondary" id="fix-tags-result-badge">0 条</span>
+    </div>
+    <p class="hint" id="fix-tags-summary"></p>
+    <ul class="simple-list compact-list" id="fix-tags-result-list"></ul>
   </section>
   </div>
   {% endif %}
@@ -1845,6 +1904,137 @@ document.addEventListener('DOMContentLoaded', () => {
 });
 
 
+
+/* 补全标签视图 */
+(function () {
+  if (!document.body || document.body.dataset.page !== 'music-library-fix-tags') return;
+
+  window.runFixTags = async function (write) {
+    const previewBtn = document.getElementById('fix-tags-preview-button');
+    const writeBtn = document.getElementById('fix-tags-write-button');
+    const stateBadge = document.getElementById('fix-tags-state-badge');
+    const progressWrap = document.getElementById('fix-tags-progress');
+    const progressText = document.getElementById('fix-tags-progress-text');
+    const progressBar = document.getElementById('fix-tags-progress-bar');
+    const panel = document.getElementById('fix-tags-result-panel');
+    const list = document.getElementById('fix-tags-result-list');
+    const badge = document.getElementById('fix-tags-result-badge');
+    const summary = document.getElementById('fix-tags-summary');
+
+    if (write && !window.confirm('将直接改写音乐文件标签（原文件会备份到 /config/tag-fix-backup/）。继续？')) {
+      return false;
+    }
+
+    const cover = document.getElementById('fix-tags-cover')?.checked ? 1 : 0;
+    const lyrics = document.getElementById('fix-tags-lyrics')?.checked ? 1 : 0;
+    const accept = document.getElementById('fix-tags-accept')?.value || 80;
+    const limit = document.getElementById('fix-tags-limit')?.value || 0;
+
+    [previewBtn, writeBtn].forEach((btn) => { if (btn) btn.disabled = true; });
+    if (stateBadge) stateBadge.textContent = write ? '写入中' : '匹配中';
+    progressWrap.style.display = 'block';
+    progressText.textContent = '正在扫描缺标签文件…';
+    progressBar.style.width = '0%';
+
+    try {
+      const url = `/api/music-fix-tags-async?write=${write ? 1 : 0}&include_cover=${cover}&include_lyrics=${lyrics}&accept=${encodeURIComponent(accept)}&limit=${encodeURIComponent(limit)}`;
+      const res = await fetch(url, { cache: 'no-store' });
+      const start = await res.json();
+      if (!start.ok) throw new Error(start.error === 'nothing-to-fix' ? '没有发现缺标签的文件' : (start.error || '启动失败'));
+      const ticket = start.ticket;
+      let last = null;
+
+      while (true) {
+        await new Promise((r) => setTimeout(r, 1200));
+        const pres = await fetch(`/api/music-fix-tags-progress?ticket=${encodeURIComponent(ticket)}`, { cache: 'no-store' });
+        const p = await pres.json();
+        if (!p.ok) continue;
+        last = p;
+        progressText.textContent = `${p.stage_text || '处理中'} · ${p.done || 0}/${p.total || 0}`;
+        progressBar.style.width = `${Math.max(0, Math.min(100, p.percent || 0))}%`;
+        if (p.stage === 'done') break;
+      }
+
+      renderFixTagsResult(last, write);
+      if (stateBadge) stateBadge.textContent = write ? '已写入' : '预览完成';
+    } catch (err) {
+      progressText.textContent = `失败：${err.message || err}`;
+      if (stateBadge) stateBadge.textContent = '失败';
+    } finally {
+      [previewBtn, writeBtn].forEach((btn) => { if (btn) btn.disabled = false; });
+    }
+    return false;
+  };
+
+  function renderFixTagsResult(data, write) {
+    const panel = document.getElementById('fix-tags-result-panel');
+    const list = document.getElementById('fix-tags-result-list');
+    const badge = document.getElementById('fix-tags-result-badge');
+    const summary = document.getElementById('fix-tags-summary');
+    if (!panel || !list) return;
+    const items = (data && data.items) || [];
+    panel.style.display = 'block';
+    badge.textContent = `${items.length} 条`;
+
+    const counts = { written: 0, skipped: 0, failed: 0, matched: 0 };
+    items.forEach((it) => {
+      if (it.match && it.match.ok) counts.matched += 1;
+      if (it.write && it.write.ok) counts.written += 1;
+      else if (it.write && /low-score/.test(it.write.error || '')) counts.skipped += 1;
+      else if (it.write) counts.failed += 1;
+    });
+    summary.textContent = write
+      ? `共 ${items.length} 个文件：写入成功 ${counts.written}，因分数不足跳过 ${counts.skipped}，失败 ${counts.failed}。`
+      : `共 ${items.length} 个文件，其中 ${counts.matched} 个匹配到候选，下面逐条列出。`;
+
+    list.innerHTML = '';
+    items.forEach((it) => {
+      const li = document.createElement('li');
+      const m = it.match || {};
+      const cur = it.current || {};
+      const curText = [cur.title, cur.artist, cur.album].filter(Boolean).join(' / ') || '（空标签）';
+      const head = document.createElement('div');
+      head.innerHTML = `<strong>${escapeHtml(it.filename || '')}</strong><br><span class="hint">现有：${escapeHtml(curText)}</span>`;
+      li.appendChild(head);
+
+      if (!m.ok) {
+        const fail = document.createElement('div');
+        fail.className = 'hint';
+        fail.textContent = `匹配失败：${m.error || '未知'}`;
+        li.appendChild(fail);
+      } else {
+        const line = document.createElement('div');
+        const flag = m.accepted ? '✅' : '⚠️';
+        line.innerHTML = `${flag} <strong>${escapeHtml(m.title || '')}</strong> — ${escapeHtml(m.artist || '')}` +
+          (m.album ? ` · 《${escapeHtml(m.album)}》` : '') +
+          (m.year ? ` · ${escapeHtml(m.year)}` : '') +
+          (m.track ? ` · #${escapeHtml(m.track)}` : '') +
+          ` <span class="hint">[${escapeHtml(m.provider || '')} 分 ${m.score}]${m.duration_diff !== null && m.duration_diff !== undefined ? ' Δ' + m.duration_diff + 's' : ''}</span>`;
+        li.appendChild(line);
+        if (!m.accepted) {
+          const warn = document.createElement('div');
+          warn.className = 'hint';
+          warn.textContent = '分数偏低，默认跳过不写；可降低阈值重试。';
+          li.appendChild(warn);
+        }
+      }
+
+      if (it.write) {
+        const w = document.createElement('div');
+        w.className = 'hint';
+        w.textContent = it.write.ok ? '已写入' : `未写入：${it.write.error || ''}`;
+        li.appendChild(w);
+      }
+      list.appendChild(li);
+    });
+  }
+
+  function escapeHtml(text) {
+    return String(text == null ? '' : text).replace(/[&<>"']/g, (ch) => ({
+      '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;'
+    })[ch]);
+  }
+})();
 
 /* 首页花瓣：只在首页视图生成，低数量低开销 */
 (function () {

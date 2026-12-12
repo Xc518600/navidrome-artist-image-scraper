@@ -13,6 +13,7 @@ COPY requirements.txt ./
 RUN pip install --no-cache-dir -r requirements.txt
 
 COPY scrape_artist_images.py ./
+COPY music_tag_fix.py ./
 COPY webapp.py ./
 COPY toplist_data.py ./
 COPY lx_source_runner.js ./

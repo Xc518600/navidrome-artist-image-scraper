@@ -21,6 +21,7 @@ from urllib.parse import quote, unquote, urlparse
 import requests
 
 import toplist_data
+import music_tag_fix
 from flask import Flask, abort, jsonify, redirect, render_template, request, send_file, url_for, Response
 from mutagen import File as MutagenFile
 from mutagen.flac import FLAC, Picture
@@ -4927,11 +4928,12 @@ def index():
         lyrics_scan = view == "lyrics"
         album_art_scan = view == "album-art"
         music_search_view = view == "music-search"
+        fix_tags_view = view == "fix-tags"
         deep_media_scan = False
         auto_home_bootstrap_wait = False
         album_art_scan_auto_triggered = False
         home_bootstrap_done = request.args.get("home_bootstrap_done") == "1"
-        if not lyrics_scan and not album_art_scan and not music_search_view and not home_bootstrap_done:
+        if not lyrics_scan and not album_art_scan and not music_search_view and not fix_tags_view and not home_bootstrap_done:
             auto_home_bootstrap_wait = bool(ensure_home_bootstrap_started() or home_bootstrap_state.get("running") or home_bootstrap_state.get("done"))
         if album_art_scan:
             # 缓存过期（扫描后曲库有变动）且当前没有扫描在跑：自动补一次扫描，页面提示已自动触发
@@ -5777,6 +5779,276 @@ def api_music_lib_download():
     except Exception:
         pass
     return jsonify({"ok": True, "file": audio_path, **result, "scrape_hint": scrape_result})
+
+
+TAG_FIX_PROGRESS: dict[str, dict] = {}
+TAG_FIX_BACKUP_DIR = Path(os.environ.get("TAG_FIX_BACKUP_DIR", "/config/tag-fix-backup"))
+
+
+def _tag_fix_roots() -> list[Path]:
+    config = get_config()
+    roots = [resolve_music_root(config)]
+    download_dir = Path(os.environ.get("MUSIC_DOWNLOAD_DIR", "/music/自己下载")).expanduser()
+    if download_dir.exists() and download_dir not in roots:
+        roots.append(download_dir)
+    return roots
+
+
+def _tag_fix_scan(limit: int = 0) -> list[dict]:
+    config = get_config()
+    skip_dirs = list(config.get("skip_dirs", []))
+    seen: set[str] = set()
+    rows: list[dict] = []
+    for root in _tag_fix_roots():
+        for row in music_tag_fix.scan_missing(root, skip_dirs=skip_dirs, limit=limit):
+            key = str(Path(row["path"]).resolve())
+            if key in seen:
+                continue
+            seen.add(key)
+            rows.append(row)
+            if limit and len(rows) >= limit:
+                return rows
+    return rows
+
+
+@app.route("/api/music-fix-tags")
+def api_music_fix_tags():
+    """批量补全音乐标签。
+
+    参数：
+      mode=match   只匹配不写盘（默认）
+      mode=write   匹配并写入（写入前备份到 TAG_FIX_BACKUP_DIR）
+      limit=N      最多处理多少个文件，0 表示不限
+      path=...     只处理指定文件（可重复）
+      include_cover=1 同时补内嵌封面
+      include_lyrics=1 同时补内嵌歌词
+      accept=80    可接受的匹配分阈值
+    """
+    mode = str(request.args.get("mode") or "match").strip().lower()
+    try:
+        limit = int(request.args.get("limit") or 0)
+    except Exception:
+        limit = 0
+    try:
+        accept_score = int(request.args.get("accept") or 80)
+    except Exception:
+        accept_score = 80
+    include_cover = str(request.args.get("include_cover") or "").lower() in {"1", "true", "yes", "on"}
+    include_lyrics = str(request.args.get("include_lyrics") or "").lower() in {"1", "true", "yes", "on"}
+    raw_paths = request.args.getlist("path")
+
+    if raw_paths:
+        rows = []
+        for raw in raw_paths:
+            path = Path(raw)
+            if not path.is_file():
+                continue
+            tags = music_tag_fix.read_tags(path)
+            rows.append({
+                "path": str(path),
+                "filename": path.name,
+                "stem": path.stem,
+                "size": path.stat().st_size,
+                "duration": round(tags.get("duration") or 0, 2),
+                "current": {
+                    "title": tags.get("title") or "",
+                    "artist": tags.get("artist") or "",
+                    "album": tags.get("album") or "",
+                },
+                "guesses": music_tag_fix.parse_filename(path.stem),
+            })
+    else:
+        rows = _tag_fix_scan(limit=limit)
+
+    session = requests.Session()
+    session.headers.update({"User-Agent": music_tag_fix.UA})
+
+    items = []
+    written = 0
+    skipped = 0
+    failed = 0
+    for row in rows:
+        try:
+            match = music_tag_fix.match_one(session, row, accept_score=accept_score)
+        except Exception as exc:
+            match = {"ok": False, "error": f"match-failed: {exc}"}
+
+        item = {
+            "path": row.get("path"),
+            "filename": row.get("filename"),
+            "current": row.get("current") or {},
+            "guesses": row.get("guesses") or [],
+            "match": match,
+        }
+
+        if mode == "write":
+            if not match.get("ok"):
+                item["write"] = {"ok": False, "error": "no-match"}
+                failed += 1
+                items.append(item)
+                continue
+            if not match.get("accepted"):
+                item["write"] = {"ok": False, "error": f"low-score:{match.get('score')}"}
+                skipped += 1
+                items.append(item)
+                continue
+
+            meta = {
+                "title": match.get("title") or "",
+                "artist": match.get("artist") or "",
+                "album": match.get("album") or "",
+                "albumartist": match.get("albumartist") or match.get("artist") or "",
+                "year": match.get("year") or "",
+                "track": match.get("track") or "",
+            }
+            lyrics_text = ""
+            if include_lyrics:
+                try:
+                    lyric = search_multisource_lyrics(str(Path(row["path"]).resolve()))
+                    if lyric.get("ok"):
+                        lyrics_text = str(lyric.get("lyrics") or "")
+                except Exception as exc:
+                    item["lyrics_error"] = str(exc)
+            cover_bytes = None
+            if include_cover:
+                cover_bytes = music_tag_fix.fetch_cover(session, match.get("cover_url") or "")
+
+            result = music_tag_fix.write_tags(
+                Path(row["path"]), meta,
+                cover_bytes=cover_bytes,
+                lyrics=lyrics_text,
+                backup_dir=TAG_FIX_BACKUP_DIR,
+            )
+            item["write"] = result
+            if result.get("ok"):
+                written += 1
+                item["written_tags"] = meta
+                if lyrics_text:
+                    item["written_lyrics"] = len(lyrics_text)
+                if cover_bytes:
+                    item["written_cover"] = len(cover_bytes)
+            else:
+                failed += 1
+
+        items.append(item)
+
+    if mode == "write":
+        clear_audio_metadata_flags_cache()
+
+    return jsonify({
+        "ok": True,
+        "mode": mode,
+        "scanned": len(rows),
+        "written": written,
+        "skipped": skipped,
+        "failed": failed,
+        "backup_dir": str(TAG_FIX_BACKUP_DIR) if mode == "write" else "",
+        "items": items,
+    })
+
+
+def _tag_fix_worker(ticket: str, rows: list[dict], write: bool, include_cover: bool,
+                    include_lyrics: bool, accept_score: int) -> None:
+    total = len(rows)
+    entry = TAG_FIX_PROGRESS.setdefault(ticket, {})
+    entry.update({"stage": "running", "stage_text": "准备中", "percent": 0,
+                  "total": total, "done": 0, "written": 0, "skipped": 0, "failed": 0, "items": []})
+    session = requests.Session()
+    session.headers.update({"User-Agent": music_tag_fix.UA})
+
+    for index, row in enumerate(rows, 1):
+        try:
+            match = music_tag_fix.match_one(session, row, accept_score=accept_score)
+        except Exception as exc:
+            match = {"ok": False, "error": f"match-failed: {exc}"}
+        item = {
+            "path": row.get("path"),
+            "filename": row.get("filename"),
+            "current": row.get("current") or {},
+            "match": match,
+        }
+        if write:
+            if not match.get("ok"):
+                item["write"] = {"ok": False, "error": "no-match"}
+                entry["failed"] += 1
+            elif not match.get("accepted"):
+                item["write"] = {"ok": False, "error": f"low-score:{match.get('score')}"}
+                entry["skipped"] += 1
+            else:
+                meta = {
+                    "title": match.get("title") or "",
+                    "artist": match.get("artist") or "",
+                    "album": match.get("album") or "",
+                    "albumartist": match.get("albumartist") or match.get("artist") or "",
+                    "year": match.get("year") or "",
+                    "track": match.get("track") or "",
+                }
+                lyrics_text = ""
+                if include_lyrics:
+                    try:
+                        lyric = search_multisource_lyrics(str(Path(row["path"]).resolve()))
+                        if lyric.get("ok"):
+                            lyrics_text = str(lyric.get("lyrics") or "")
+                    except Exception:
+                        pass
+                cover_bytes = music_tag_fix.fetch_cover(session, match.get("cover_url") or "") if include_cover else None
+                result = music_tag_fix.write_tags(
+                    Path(row["path"]), meta, cover_bytes=cover_bytes, lyrics=lyrics_text,
+                    backup_dir=TAG_FIX_BACKUP_DIR,
+                )
+                item["write"] = result
+                if result.get("ok"):
+                    entry["written"] += 1
+                else:
+                    entry["failed"] += 1
+        entry["items"].append(item)
+        entry["done"] = index
+        entry["percent"] = int(index * 100 / total) if total else 100
+        entry["stage_text"] = f"{index}/{total} {row.get('filename') or ''}"
+        entry["items"] = entry["items"][-200:]
+
+    if write:
+        clear_audio_metadata_flags_cache()
+    entry.update({"stage": "done", "percent": 100, "stage_text": "完成"})
+
+
+@app.route("/api/music-fix-tags-async")
+def api_music_fix_tags_async():
+    write = str(request.args.get("write") or "").lower() in {"1", "true", "yes", "on"}
+    include_cover = str(request.args.get("include_cover") or "").lower() in {"1", "true", "yes", "on"}
+    include_lyrics = str(request.args.get("include_lyrics") or "").lower() in {"1", "true", "yes", "on"}
+    try:
+        limit = int(request.args.get("limit") or 0)
+    except Exception:
+        limit = 0
+    try:
+        accept_score = int(request.args.get("accept") or 80)
+    except Exception:
+        accept_score = 80
+
+    rows = _tag_fix_scan(limit=limit)
+    if not rows:
+        return jsonify({"ok": False, "error": "nothing-to-fix", "scanned": 0}), 400
+
+    ticket = uuid.uuid4().hex[:16]
+    TAG_FIX_PROGRESS[ticket] = {"stage": "queued", "stage_text": "排队中", "percent": 0,
+                               "total": len(rows), "done": 0, "written": 0, "skipped": 0,
+                               "failed": 0, "items": []}
+    threading.Thread(
+        target=_tag_fix_worker,
+        args=(ticket, rows, write, include_cover, include_lyrics, accept_score),
+        daemon=True,
+    ).start()
+    return jsonify({"ok": True, "ticket": ticket, "total": len(rows), "write": write})
+
+
+@app.route("/api/music-fix-tags-progress")
+def api_music_fix_tags_progress():
+    ticket = str(request.args.get("ticket") or "").strip()
+    entry = TAG_FIX_PROGRESS.get(ticket)
+    if not entry:
+        return jsonify({"ok": False, "error": "unknown-ticket"}), 404
+    return jsonify({"ok": True, **entry})
 
 
 @app.route("/api/job", methods=["GET", "POST"])
