@@ -243,12 +243,22 @@ def read_tags(path: Path) -> dict:
     except Exception:
         return {}
     try:
+        audio = MutagenFile(str(path), easy=True)
+    except TypeError:
         audio = MutagenFile(str(path))
     except Exception:
         return {}
     if audio is None:
         return {}
     tags = dict(audio.tags or {})
+    # easy 模式对 ID3/MP4 归一化键名；补一层原生键兜底
+    try:
+        raw = MutagenFile(str(path))
+        raw_tags = dict(getattr(raw, "tags", None) or {})
+    except Exception:
+        raw_tags = {}
+    for key, value in raw_tags.items():
+        tags.setdefault(str(key), value)
 
     def first(*keys):
         for key in keys:
@@ -260,12 +270,12 @@ def read_tags(path: Path) -> dict:
         return ""
 
     return {
-        "title": first("title", "\xa9nam"),
-        "artist": first("artist", "\xa9ART"),
-        "album": first("album", "\xa9alb"),
-        "albumartist": first("albumartist", "album artist", "aART"),
-        "track": first("tracknumber", "trkn", "track"),
-        "year": first("year", "date", "\xa9day"),
+        "title": first("title", "TIT2", "\xa9nam"),
+        "artist": first("artist", "TPE1", "\xa9ART"),
+        "album": first("album", "TALB", "\xa9alb"),
+        "albumartist": first("albumartist", "album artist", "TPE2", "aART"),
+        "track": first("tracknumber", "TRCK", "trkn", "track"),
+        "year": first("year", "date", "TDRC", "TDOR", "\xa9day"),
         "duration": float(getattr(getattr(audio, "info", None), "length", 0) or 0),
         "raw_keys": sorted({str(k) for k in tags.keys()}),
     }
